@@ -1,11 +1,11 @@
 use tokio::io::AsyncWriteExt;
 use warp::Filter;
 use crate::models::{
-    ChatsQuery, MarkReadRequest, MediaQuery, MessagesQuery, SendAudioRequest, SendMessageRequest,
+    ChatsQuery, ContactsQuery, MarkReadRequest, MediaQuery, MessagesQuery, SendAudioRequest, SendMessageRequest,
 };
 use crate::formatting::to_ascii_escaped_json;
 use crate::session::{get_or_create_device, DeviceRegistry};
-use crate::store::{clear_unread_in_store, load_chats_for_device, load_messages_for_device};
+use crate::store::{clear_unread_in_store, load_chats_for_device, load_contacts_for_device, load_messages_for_device};
 
 pub fn create_routes(
     registry: DeviceRegistry,
@@ -14,10 +14,11 @@ pub fn create_routes(
     let reg1 = registry.clone();
     let status_route = warp::path!("api" / "device" / String / "status")
         .and(warp::get())
-        .and_then(move |device_id: String| {
+        .and(warp::header::optional::<String>("x-device-key"))
+        .and_then(move |device_id: String, key_opt: Option<String>| {
             let reg = reg1.clone();
             async move {
-                let session = get_or_create_device(reg, device_id).await;
+                let session = get_or_create_device(reg, device_id, key_opt).await;
                 let status = session.status.lock().await.clone();
                 let has_qr = session.latest_qr_png.lock().await.is_some();
                 let res = serde_json::json!({
@@ -38,10 +39,11 @@ pub fn create_routes(
     let reg2 = registry.clone();
     let qr_png_route = warp::path!("api" / "device" / String / "qr.png")
         .and(warp::get())
-        .and_then(move |device_id: String| {
+        .and(warp::header::optional::<String>("x-device-key"))
+        .and_then(move |device_id: String, key_opt: Option<String>| {
             let reg = reg2.clone();
             async move {
-                let session = get_or_create_device(reg, device_id).await;
+                let session = get_or_create_device(reg, device_id, key_opt).await;
                 let png_opt = session.latest_qr_png.lock().await.clone();
                 match png_opt {
                     Some(bytes) => {
@@ -128,19 +130,39 @@ pub fn create_routes(
         });
 
     // Route: GET /api/device/:device_id/chats?limit=50
+    let reg_chats = registry.clone();
     let chats_route = warp::path!("api" / "device" / String / "chats")
         .and(warp::get())
         .and(warp::query::<ChatsQuery>())
-        .and_then(move |device_id: String, query: ChatsQuery| {
+        .and(warp::header::optional::<String>("x-device-key"))
+        .and_then(move |device_id: String, query: ChatsQuery, key_opt: Option<String>| {
+            let reg = reg_chats.clone();
             async move {
+                let session = get_or_create_device(reg, device_id.clone(), key_opt.clone()).await;
+                let active_key = key_opt.or_else(|| session.device_key.try_lock().ok().and_then(|g| g.clone()));
                 let limit = query.limit.unwrap_or(50);
-                let json_res = load_chats_for_device(&device_id, limit).await;
-                Ok::<_, warp::Rejection>(
-                    warp::http::Response::builder()
-                        .header("Content-Type", "application/json; charset=utf-8")
-                        .body(to_ascii_escaped_json(&json_res))
-                        .unwrap()
-                )
+                match load_chats_for_device(&device_id, active_key.as_deref(), limit).await {
+                    Ok(json_res) => {
+                        Ok::<_, warp::Rejection>(
+                            warp::http::Response::builder()
+                                .header("Content-Type", "application/json; charset=utf-8")
+                                .body(to_ascii_escaped_json(&json_res))
+                                .unwrap()
+                        )
+                    }
+                    Err(err) => {
+                        Ok::<_, warp::Rejection>(
+                            warp::http::Response::builder()
+                                .status(warp::http::StatusCode::UNAUTHORIZED)
+                                .header("Content-Type", "application/json; charset=utf-8")
+                                .body(to_ascii_escaped_json(&serde_json::json!({
+                                    "error": "Unauthorized",
+                                    "message": err
+                                })))
+                                .unwrap()
+                        )
+                    }
+                }
             }
         });
 
@@ -149,51 +171,67 @@ pub fn create_routes(
     let messages_route = warp::path!("api" / "device" / String / "messages")
         .and(warp::get())
         .and(warp::query::<MessagesQuery>())
-        .and_then(move |device_id: String, query: MessagesQuery| {
+        .and(warp::header::optional::<String>("x-device-key"))
+        .and_then(move |device_id: String, query: MessagesQuery, key_opt: Option<String>| {
             let reg = reg_msg.clone();
             async move {
+                let session = get_or_create_device(reg.clone(), device_id.clone(), key_opt.clone()).await;
+                let active_key = key_opt.or_else(|| session.device_key.try_lock().ok().and_then(|g| g.clone()));
                 let limit = query.limit.unwrap_or(15);
-                let json_res = load_messages_for_device(&device_id, &query.jid, limit, query.before_ts).await;
-
-                if query.jid.contains("@g.us") {
-                    if let Some(msgs) = json_res.get("messages").and_then(|m| m.as_array()) {
-                        let missing_ids: Vec<String> = msgs.iter().filter_map(|m| {
-                            let fm = m.get("fromMe").and_then(|f| f.as_bool()).unwrap_or(false);
-                            let part = m.get("participant").and_then(|p| p.as_str()).unwrap_or("");
-                            if !fm && part.is_empty() {
-                                m.get("id").and_then(|i| i.as_str()).map(|s| s.to_string())
-                            } else {
-                                None
-                            }
-                        }).collect();
-                        if !missing_ids.is_empty() {
-                            let session = get_or_create_device(reg, device_id).await;
-                            let cursor_id = msgs.last().and_then(|m| m.get("id")).and_then(|i| i.as_str()).unwrap_or("");
-                            let cursor_ts = msgs.last().and_then(|m| m.get("timestamp")).and_then(|t| t.as_i64()).unwrap_or(0);
-                            let cmd = serde_json::json!({
-                                "action": "fetch_history",
-                                "jid": query.jid,
-                                "oldestId": cursor_id,
-                                "oldestTs": cursor_ts,
-                                "missingIds": missing_ids
-                            });
-                            let mut guard = session.stdin.lock().await;
-                            if let Some(stdin) = guard.as_mut() {
-                                let mut cmd_str = cmd.to_string();
-                                cmd_str.push('\n');
-                                let _ = stdin.write_all(cmd_str.as_bytes()).await;
-                                let _ = stdin.flush().await;
+                match load_messages_for_device(&device_id, active_key.as_deref(), &query.jid, limit, query.before_ts).await {
+                    Ok(json_res) => {
+                        if query.jid.contains("@g.us") {
+                            if let Some(msgs) = json_res.get("messages").and_then(|m| m.as_array()) {
+                                let missing_ids: Vec<String> = msgs.iter().filter_map(|m| {
+                                    let fm = m.get("fromMe").and_then(|f| f.as_bool()).unwrap_or(false);
+                                    let part = m.get("participant").and_then(|p| p.as_str()).unwrap_or("");
+                                    if !fm && part.is_empty() {
+                                        m.get("id").and_then(|i| i.as_str()).map(|s| s.to_string())
+                                    } else {
+                                        None
+                                    }
+                                }).collect();
+                                if !missing_ids.is_empty() {
+                                    let cursor_id = msgs.last().and_then(|m| m.get("id")).and_then(|i| i.as_str()).unwrap_or("");
+                                    let cursor_ts = msgs.last().and_then(|m| m.get("timestamp")).and_then(|t| t.as_i64()).unwrap_or(0);
+                                    let cmd = serde_json::json!({
+                                        "action": "fetch_history",
+                                        "jid": query.jid,
+                                        "oldestId": cursor_id,
+                                        "oldestTs": cursor_ts,
+                                        "missingIds": missing_ids
+                                    });
+                                    let mut guard = session.stdin.lock().await;
+                                    if let Some(stdin) = guard.as_mut() {
+                                        let mut cmd_str = cmd.to_string();
+                                        cmd_str.push('\n');
+                                        let _ = stdin.write_all(cmd_str.as_bytes()).await;
+                                        let _ = stdin.flush().await;
+                                    }
+                                }
                             }
                         }
+
+                        Ok::<_, warp::Rejection>(
+                            warp::http::Response::builder()
+                                .header("Content-Type", "application/json; charset=utf-8")
+                                .body(to_ascii_escaped_json(&json_res))
+                                .unwrap()
+                        )
+                    }
+                    Err(err) => {
+                        Ok::<_, warp::Rejection>(
+                            warp::http::Response::builder()
+                                .status(warp::http::StatusCode::UNAUTHORIZED)
+                                .header("Content-Type", "application/json; charset=utf-8")
+                                .body(to_ascii_escaped_json(&serde_json::json!({
+                                    "error": "Unauthorized",
+                                    "message": err
+                                })))
+                                .unwrap()
+                        )
                     }
                 }
-
-                Ok::<_, warp::Rejection>(
-                    warp::http::Response::builder()
-                        .header("Content-Type", "application/json; charset=utf-8")
-                        .body(to_ascii_escaped_json(&json_res))
-                        .unwrap()
-                )
             }
         });
 
@@ -202,10 +240,11 @@ pub fn create_routes(
     let send_route = warp::path!("api" / "device" / String / "send")
         .and(warp::post())
         .and(warp::body::json())
-        .and_then(move |device_id: String, req: SendMessageRequest| {
+        .and(warp::header::optional::<String>("x-device-key"))
+        .and_then(move |device_id: String, req: SendMessageRequest, key_opt: Option<String>| {
             let reg = reg4.clone();
             async move {
-                let session = get_or_create_device(reg, device_id).await;
+                let session = get_or_create_device(reg, device_id, key_opt).await;
                 let cmd = serde_json::json!({
                     "action": "send_message",
                     "to": req.to,
@@ -238,10 +277,11 @@ pub fn create_routes(
     let send_audio_route = warp::path!("api" / "device" / String / "send_audio")
         .and(warp::post())
         .and(warp::body::json())
-        .and_then(move |device_id: String, req: SendAudioRequest| {
+        .and(warp::header::optional::<String>("x-device-key"))
+        .and_then(move |device_id: String, req: SendAudioRequest, key_opt: Option<String>| {
             let reg = reg_audio.clone();
             async move {
-                let session = get_or_create_device(reg, device_id).await;
+                let session = get_or_create_device(reg, device_id, key_opt).await;
                 let cmd = serde_json::json!({
                     "action": "send_audio",
                     "to": req.to,
@@ -269,10 +309,11 @@ pub fn create_routes(
     let reg5 = registry.clone();
     let sync_route = warp::path!("api" / "device" / String / "sync")
         .and(warp::get())
-        .and_then(move |device_id: String| {
+        .and(warp::header::optional::<String>("x-device-key"))
+        .and_then(move |device_id: String, key_opt: Option<String>| {
             let reg = reg5.clone();
             async move {
-                let session = get_or_create_device(reg, device_id).await;
+                let session = get_or_create_device(reg, device_id, key_opt).await;
                 let mut rx = session.event_tx.subscribe();
                 let event = tokio::time::timeout(tokio::time::Duration::from_secs(20), rx.recv()).await;
                 match event {
@@ -301,10 +342,12 @@ pub fn create_routes(
     let mark_read_route = warp::path!("api" / "device" / String / "mark_read")
         .and(warp::post())
         .and(warp::body::json())
-        .and_then(move |device_id: String, req: MarkReadRequest| {
+        .and(warp::header::optional::<String>("x-device-key"))
+        .and_then(move |device_id: String, req: MarkReadRequest, key_opt: Option<String>| {
             let reg = reg_read.clone();
             async move {
-                let session = get_or_create_device(reg, device_id.clone()).await;
+                let session = get_or_create_device(reg, device_id.clone(), key_opt.clone()).await;
+                let active_key = key_opt.or_else(|| session.device_key.try_lock().ok().and_then(|g| g.clone()));
                 let cmd = serde_json::json!({
                     "action": "mark_read",
                     "jid": req.jid
@@ -316,7 +359,7 @@ pub fn create_routes(
                     let _ = stdin.write_all(cmd_str.as_bytes()).await;
                     let _ = stdin.flush().await;
                 }
-                clear_unread_in_store(&device_id, &req.jid).await;
+                clear_unread_in_store(&device_id, active_key.as_deref(), &req.jid).await;
                 Ok::<_, warp::Rejection>(
                     warp::http::Response::builder()
                         .header("Content-Type", "application/json; charset=utf-8")
@@ -326,10 +369,48 @@ pub fn create_routes(
             }
         });
 
+    // Route: GET /api/device/:device_id/contacts?q=...&limit=150
+    let reg_contacts = registry.clone();
+    let contacts_route = warp::path!("api" / "device" / String / "contacts")
+        .and(warp::get())
+        .and(warp::query::<ContactsQuery>())
+        .and(warp::header::optional::<String>("x-device-key"))
+        .and_then(move |device_id: String, query: ContactsQuery, key_opt: Option<String>| {
+            let reg = reg_contacts.clone();
+            async move {
+                let session = get_or_create_device(reg, device_id.clone(), key_opt.clone()).await;
+                let active_key = key_opt.or_else(|| session.device_key.try_lock().ok().and_then(|g| g.clone()));
+                let limit = query.limit.unwrap_or(150);
+                match load_contacts_for_device(&device_id, active_key.as_deref(), query.q.as_deref(), limit).await {
+                    Ok(json_res) => {
+                        Ok::<_, warp::Rejection>(
+                            warp::http::Response::builder()
+                                .header("Content-Type", "application/json; charset=utf-8")
+                                .body(to_ascii_escaped_json(&json_res))
+                                .unwrap()
+                        )
+                    }
+                    Err(err) => {
+                        Ok::<_, warp::Rejection>(
+                            warp::http::Response::builder()
+                                .status(warp::http::StatusCode::UNAUTHORIZED)
+                                .header("Content-Type", "application/json; charset=utf-8")
+                                .body(to_ascii_escaped_json(&serde_json::json!({
+                                    "error": "Unauthorized",
+                                    "message": err
+                                })))
+                                .unwrap()
+                        )
+                    }
+                }
+            }
+        });
+
     status_route
         .or(qr_png_route)
         .or(media_route)
         .or(chats_route)
+        .or(contacts_route)
         .or(messages_route)
         .or(send_route)
         .or(send_audio_route)

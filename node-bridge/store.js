@@ -1,9 +1,11 @@
 const fs = require('fs');
 const path = require('path');
+const { encryptChatsStore, decryptChatsStore } = require('./crypto');
 
 class FileChatStore {
-    constructor(dir) {
+    constructor(dir, deviceKey = '') {
         this.sessionDir = dir;
+        this.deviceKey = deviceKey;
         this.filePath = path.join(dir, 'chats_store.json');
         this.chats = new Map(); // jid -> { jid, name, lastMessage, timestamp, unread }
         this.messages = new Map(); // jid -> [ { id, fromMe, text, timestamp } ]
@@ -12,6 +14,13 @@ class FileChatStore {
         this.phoneToLid = new Map(); // phone -> lid
         this.loadLidMappings();
         this.load();
+    }
+
+    setDeviceKey(key) {
+        if (key && key !== this.deviceKey) {
+            this.deviceKey = key;
+            this.load();
+        }
     }
 
     loadLidMappings() {
@@ -64,7 +73,15 @@ class FileChatStore {
     load() {
         try {
             if (fs.existsSync(this.filePath)) {
-                const data = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+                const raw = fs.readFileSync(this.filePath, 'utf8');
+                let data;
+                try {
+                    data = decryptChatsStore(raw, this.deviceKey);
+                } catch (decErr) {
+                    console.error(`[FileChatStore] Decryption notice for ${this.filePath}: ${decErr.message}`);
+                    return;
+                }
+                if (!data) return;
                 if (data.contacts) {
                     for (const [k, v] of Object.entries(data.contacts)) {
                         this.contacts.set(this.canonicalJid(k), v);
@@ -87,7 +104,9 @@ class FileChatStore {
                     }
                 }
             }
-        } catch (e) {}
+        } catch (e) {
+            console.error('[FileChatStore] Load error:', e.message);
+        }
     }
 
     save() {
@@ -98,8 +117,26 @@ class FileChatStore {
                 contacts: Object.fromEntries(this.contacts),
                 lidMap: Object.fromEntries(this.lidMap)
             };
-            fs.writeFileSync(this.filePath, JSON.stringify(data, null, 2), 'utf8');
-        } catch (e) {}
+            let content;
+            if (this.deviceKey) {
+                content = encryptChatsStore(data, this.deviceKey);
+            } else {
+                // If no device key yet, verify if existing file on disk was encrypted.
+                // Never overwrite encrypted store with unencrypted data!
+                if (fs.existsSync(this.filePath)) {
+                    try {
+                        const existing = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+                        if (existing && existing._encrypted) {
+                            return;
+                        }
+                    } catch (_) {}
+                }
+                content = JSON.stringify(data, null, 2);
+            }
+            fs.writeFileSync(this.filePath, content, 'utf8');
+        } catch (e) {
+            console.error('[FileChatStore] Save error:', e.message);
+        }
     }
 
     upsertChat(rawJid, name, unread = 0, lastMessage = '', timestamp = 0) {

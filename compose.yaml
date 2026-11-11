@@ -1,0 +1,12 @@
+services:
+  api:
+    build: .
+    image: baileys-j2me:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8085:8085"
+    volumes:
+      - sessions:/app/sessions
+    stop_grace_period: 30s
+volumes:
+  sessions:

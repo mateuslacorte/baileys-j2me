@@ -170,6 +170,12 @@ function registerCommands(sock, { deviceId, store }) {
                 }
             } else if (cmd.action === 'logout') {
                 await sock.logout();
+            } else if (cmd.action === 'set_key') {
+                if (cmd.key) {
+                    store.setDeviceKey(cmd.key);
+                    store.save();
+                    safeSend({ type: 'key_updated', status: 'ok' });
+                }
             }
         } catch (e) {
             safeSend({ type: 'error', error: e.message });

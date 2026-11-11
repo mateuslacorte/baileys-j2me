@@ -34,6 +34,12 @@ pub struct ChatsQuery {
 }
 
 #[derive(Deserialize)]
+pub struct ContactsQuery {
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
 pub struct MessagesQuery {
     pub jid: String,
     pub limit: Option<usize>,

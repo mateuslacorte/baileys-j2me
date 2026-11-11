@@ -90,8 +90,20 @@ function registerEvents(sock, { deviceId, sessionDir, store, saveCreds, onReconn
                 store.contacts.set(c.id, name);
             }
             const targetJid = normalizeJid(cId, store);
-            store.upsertChat(targetJid, name || targetJid.split('@')[0]);
-            list.push({ jid: targetJid, name: name || targetJid.split('@')[0] });
+            if (store.chats.has(targetJid)) {
+                const exChat = store.chats.get(targetJid);
+                if (name && (!exChat.name || /^\d+$/.test(exChat.name) || exChat.name === targetJid.split('@')[0])) {
+                    exChat.name = name;
+                }
+                if (exChat.lastMessage || (exChat.unread && exChat.unread > 0)) {
+                    list.push({
+                        jid: targetJid,
+                        name: exChat.name || name || targetJid.split('@')[0],
+                        lastMessage: exChat.lastMessage || '',
+                        unread: exChat.unread || 0
+                    });
+                }
+            }
         }
         store.save();
         if (list.length > 0) {

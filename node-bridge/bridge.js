@@ -12,13 +12,14 @@ process.stdout.on('error', (err) => {
 });
 
 const deviceId = process.argv[2] || 'default_device';
+const deviceKey = process.argv[3] || process.env.DEVICE_KEY || '';
 const sessionDir = path.join(__dirname, '..', 'sessions', deviceId);
 
 if (!fs.existsSync(sessionDir)) {
     fs.mkdirSync(sessionDir, { recursive: true });
 }
 
-const store = new FileChatStore(sessionDir);
+const store = new FileChatStore(sessionDir, deviceKey);
 
 async function startBridge() {
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);

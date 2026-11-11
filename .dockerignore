@@ -1,0 +1,7 @@
+.git
+target
+node-bridge/node_modules
+sessions
+.env
+.env.*
+.firecrawl

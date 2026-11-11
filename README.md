@@ -332,3 +332,26 @@ The Rust server provides the following endpoints for J2ME client interaction:
 | `POST` | `/api/device/:device_id/send_audio` | Send a voice note encoded in AMR or audio format. |
 | `POST` | `/api/device/:device_id/mark_read` | Mark messages from a contact/group as read. |
 | `GET` | `/api/device/:device_id/sync` | High-efficiency long-polling sync route for real-time message updates and heartbeats. |
+
+## DigitalOcean deployment
+
+See [DigitalOcean installation and Marketplace preparation](deploy/digitalocean/README.md)
+for the Docker deployment, persistent sessions, installer and Packer snapshot candidate.
+
+## Default client base
+
+Use the server origin with API path `/` in Members. The Java ME client appends
+`/api/device/...` itself. For Orbit use host `bridge.orbit.lacorte.dev`, HTTPS,
+port `443`, path `/`, and leave optional Basic Auth credentials empty. The server
+natively exposes `/api/device/...` and `/healthz`; `GET /` describes this contract.
+
+## API username and password
+
+Set both `BAILEYS_AUTH_USERNAME` and `BAILEYS_AUTH_PASSWORD` in the service
+environment to enable HTTP Basic authentication on every device API route,
+including QR, media, synchronization and send requests. Configure the same values
+in Members before compiling. Device keys remain required by the existing protocol.
+Incomplete or empty credential configuration stops startup rather than disabling
+authentication. If both variables are absent, local development stays unauthenticated.
+Root service information and `/healthz` remain public. Use HTTPS for credentials.
+Production secrets belong in a root-readable systemd EnvironmentFile, not source.

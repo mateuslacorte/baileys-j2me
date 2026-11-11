@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{broadcast, Mutex};
 use qrcode::QrCode;
@@ -11,6 +11,7 @@ use crate::formatting::to_ascii_escaped_json;
 
 pub struct DeviceSession {
     pub device_id: String,
+    pub device_key: Arc<Mutex<Option<String>>>,
     pub stdin: Arc<Mutex<Option<ChildStdin>>>,
     pub latest_qr_png: Arc<Mutex<Option<Vec<u8>>>>,
     pub latest_qr_raw: Arc<Mutex<Option<String>>>,
@@ -28,18 +29,56 @@ pub fn generate_qr_png(content: &str) -> Result<Vec<u8>, Box<dyn std::error::Err
     Ok(bytes)
 }
 
+pub async fn update_device_key(session: &Arc<DeviceSession>, key: &str) {
+    if key.is_empty() {
+        return;
+    }
+    let should_notify = {
+        let mut guard = session.device_key.lock().await;
+        if guard.as_deref() != Some(key) {
+            *guard = Some(key.to_string());
+            true
+        } else {
+            false
+        }
+    };
+
+    if should_notify {
+        let mut stdin_guard = session.stdin.lock().await;
+        if let Some(stdin) = stdin_guard.as_mut() {
+            let cmd = serde_json::json!({
+                "action": "set_key",
+                "key": key
+            });
+            let mut line = cmd.to_string();
+            line.push('\n');
+            let _ = stdin.write_all(line.as_bytes()).await;
+            let _ = stdin.flush().await;
+        }
+    }
+}
+
 pub async fn get_or_create_device(
     registry: DeviceRegistry,
     device_id: String,
+    device_key_opt: Option<String>,
 ) -> Arc<DeviceSession> {
     let mut reg = registry.lock().await;
     if let Some(session) = reg.get(&device_id) {
+        if let Some(key) = &device_key_opt {
+            let s = session.clone();
+            let k = key.clone();
+            tokio::spawn(async move {
+                update_device_key(&s, &k).await;
+            });
+        }
         return session.clone();
     }
 
     let (tx, _) = broadcast::channel(500);
     let session = Arc::new(DeviceSession {
         device_id: device_id.clone(),
+        device_key: Arc::new(Mutex::new(device_key_opt.clone())),
         stdin: Arc::new(Mutex::new(None)),
         latest_qr_png: Arc::new(Mutex::new(None)),
         latest_qr_raw: Arc::new(Mutex::new(None)),
@@ -59,12 +98,16 @@ pub async fn get_or_create_device(
     let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let script_path = current_dir.join("node-bridge").join("bridge.js");
 
-    let mut child: Child = Command::new(&node_path)
-        .arg(&script_path)
-        .arg(&device_id)
-        .stdin(Stdio::piped())
+    let mut cmd = Command::new(&node_path);
+    cmd.arg(&script_path).arg(&device_id);
+    if let Some(k) = &device_key_opt {
+        cmd.arg(k);
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let mut child: Child = cmd
         .spawn()
         .expect("Failed to spawn node baileys bridge process");
 

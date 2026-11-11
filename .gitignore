@@ -4,3 +4,6 @@
 node-bridge/node_modules/
 sessions/*
 !sessions/.gitkeep
+.firecrawl/
+deploy/digitalocean/manifest.json
+*.pkrvars.hcl
