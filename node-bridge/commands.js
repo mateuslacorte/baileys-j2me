@@ -1,12 +1,22 @@
 const readline = require('readline');
 const { safeSend, normalizeJid, resolveMentions, getBestName } = require('./utils');
 
-function registerCommands(sock, { deviceId, store }) {
+/**
+ * Reads JSON commands from stdin. Register ONCE per process: the socket is looked up per command
+ * through getSock(), so reconnects don't stack readline interfaces (each one used to keep its dead
+ * socket alive and re-run every command on it).
+ */
+function registerCommands(getSock, { deviceId, store }) {
     const rl = readline.createInterface({ input: process.stdin, terminal: false });
 
     rl.on('line', async (line) => {
         try {
             if (!line.trim()) return;
+            const sock = getSock();
+            if (!sock) {
+                safeSend({ type: 'error', error: 'not connected yet' });
+                return;
+            }
             const cmd = JSON.parse(line);
 
             if (cmd.action === 'send_message') {
