@@ -10,7 +10,7 @@ use warp::Filter;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use crate::session::DeviceRegistry;
+use crate::session::{cleanup_idle_sessions, DeviceRegistry};
 use crate::routes::create_routes;
 
 #[tokio::main]
@@ -20,6 +20,7 @@ async fn main() {
     println!("=====================================================");
 
     let registry: DeviceRegistry = Arc::new(Mutex::new(HashMap::new()));
+    tokio::spawn(cleanup_idle_sessions(registry.clone()));
     let config = auth::BasicAuth::from_env().expect("Invalid Baileys API authentication configuration");
     let routes = service_routes().or(auth::require(config).and(create_routes(registry))).recover(auth::recover);
 

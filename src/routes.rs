@@ -4,7 +4,7 @@ use crate::models::{
     ChatsQuery, ContactsQuery, MarkReadRequest, MediaQuery, MessagesQuery, SendAudioRequest, SendMessageRequest,
 };
 use crate::formatting::to_ascii_escaped_json;
-use crate::session::{get_or_create_device, DeviceRegistry};
+use crate::session::{close_session, get_or_create_device, DeviceRegistry};
 use crate::store::{clear_unread_in_store, load_chats_for_device, load_contacts_for_device, load_messages_for_device};
 
 pub fn create_routes(
@@ -406,6 +406,23 @@ pub fn create_routes(
             }
         });
 
+    // Route: DELETE /api/device/:device_id
+    let reg_close = registry.clone();
+    let close_route = warp::path!("api" / "device" / String)
+        .and(warp::delete())
+        .and_then(move |device_id: String| {
+            let reg = reg_close.clone();
+            async move {
+                close_session(reg, &device_id).await;
+                Ok::<_, warp::Rejection>(
+                    warp::http::Response::builder()
+                        .header("Content-Type", "application/json; charset=utf-8")
+                        .body(to_ascii_escaped_json(&serde_json::json!({"status": "closed"})))
+                        .unwrap()
+                )
+            }
+        });
+
     status_route
         .or(qr_png_route)
         .or(media_route)
@@ -416,4 +433,5 @@ pub fn create_routes(
         .or(send_audio_route)
         .or(mark_read_route)
         .or(sync_route)
+        .or(close_route)
 }

@@ -13,13 +13,55 @@ pub struct DeviceSession {
     pub device_id: String,
     pub device_key: Arc<Mutex<Option<String>>>,
     pub stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pub child: Arc<Mutex<Option<Child>>>,
     pub latest_qr_png: Arc<Mutex<Option<Vec<u8>>>>,
     pub latest_qr_raw: Arc<Mutex<Option<String>>>,
     pub status: Arc<Mutex<String>>,
     pub event_tx: broadcast::Sender<String>,
+    pub last_activity: Arc<Mutex<std::time::Instant>>,
 }
 
 pub type DeviceRegistry = Arc<Mutex<HashMap<String, Arc<DeviceSession>>>>;
+
+pub async fn close_session(registry: DeviceRegistry, device_id: &str) {
+    let session = {
+        let mut reg = registry.lock().await;
+        reg.remove(device_id)
+    };
+    if let Some(session) = session {
+        let _ = session.stdin.lock().await.take();
+        if let Some(mut child) = session.child.lock().await.take() {
+            let _ = child.kill().await;
+        }
+        eprintln!("[session] Closed session: {}", device_id);
+    }
+}
+
+pub async fn cleanup_idle_sessions(registry: DeviceRegistry) {
+    let idle_timeout = std::time::Duration::from_secs(30 * 60);
+    loop {
+        tokio::time::sleep(tokio::time::Duration::from_secs(5 * 60)).await;
+        let idle_ids: Vec<String> = {
+            let reg = registry.lock().await;
+            let now = std::time::Instant::now();
+            reg.iter()
+                .filter_map(|(id, session)| {
+                    session.last_activity.try_lock().ok().and_then(|last| {
+                        if now.duration_since(*last) > idle_timeout {
+                            Some(id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect()
+        };
+        for id in idle_ids {
+            eprintln!("[session] Closing idle session: {}", id);
+            close_session(registry.clone(), &id).await;
+        }
+    }
+}
 
 pub fn generate_qr_png(content: &str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let code = QrCode::new(content.as_bytes())?;
@@ -65,6 +107,7 @@ pub async fn get_or_create_device(
 ) -> Arc<DeviceSession> {
     let mut reg = registry.lock().await;
     if let Some(session) = reg.get(&device_id) {
+        *session.last_activity.lock().await = std::time::Instant::now();
         if let Some(key) = &device_key_opt {
             let s = session.clone();
             let k = key.clone();
@@ -75,15 +118,17 @@ pub async fn get_or_create_device(
         return session.clone();
     }
 
-    let (tx, _) = broadcast::channel(500);
+    let (tx, _) = broadcast::channel(64);
     let session = Arc::new(DeviceSession {
         device_id: device_id.clone(),
         device_key: Arc::new(Mutex::new(device_key_opt.clone())),
         stdin: Arc::new(Mutex::new(None)),
+        child: Arc::new(Mutex::new(None)),
         latest_qr_png: Arc::new(Mutex::new(None)),
         latest_qr_raw: Arc::new(Mutex::new(None)),
         status: Arc::new(Mutex::new("initializing".to_string())),
         event_tx: tx,
+        last_activity: Arc::new(Mutex::new(std::time::Instant::now())),
     });
 
     reg.insert(device_id.clone(), session.clone());
@@ -99,7 +144,9 @@ pub async fn get_or_create_device(
     let script_path = current_dir.join("node-bridge").join("bridge.js");
 
     let mut cmd = Command::new(&node_path);
-    cmd.arg(&script_path).arg(&device_id);
+    cmd.arg("--max-old-space-size=256")
+        .arg(&script_path)
+        .arg(&device_id);
     if let Some(k) = &device_key_opt {
         cmd.arg(k);
     }
@@ -112,9 +159,9 @@ pub async fn get_or_create_device(
         .expect("Failed to spawn node baileys bridge process");
 
     let child_stdin = child.stdin.take().expect("Failed to open child stdin");
-    *session.stdin.lock().await = Some(child_stdin);
-
     let child_stdout = child.stdout.take().expect("Failed to open child stdout");
+    *session.stdin.lock().await = Some(child_stdin);
+    *session.child.lock().await = Some(child);
     let session_clone = session.clone();
 
     tokio::spawn(async move {

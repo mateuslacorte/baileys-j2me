@@ -111,6 +111,7 @@ class FileChatStore {
 
     save() {
         try {
+            this._trimContacts();
             const data = {
                 chats: Array.from(this.chats.values()),
                 messages: Object.fromEntries(this.messages),
@@ -136,6 +137,16 @@ class FileChatStore {
             fs.writeFileSync(this.filePath, content, 'utf8');
         } catch (e) {
             console.error('[FileChatStore] Save error:', e.message);
+        }
+    }
+
+    _trimContacts() {
+        if (this.contacts.size > 3000) {
+            const excess = this.contacts.size - 2500;
+            const iter = this.contacts.keys();
+            for (let i = 0; i < excess; i++) {
+                this.contacts.delete(iter.next().value);
+            }
         }
     }
 
