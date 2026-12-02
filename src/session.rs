@@ -67,7 +67,7 @@ pub fn generate_qr_png(content: &str) -> Result<Vec<u8>, Box<dyn std::error::Err
     let code = QrCode::new(content.as_bytes())?;
     let image = code.render::<Luma<u8>>().min_dimensions(200, 200).build();
     let mut bytes: Vec<u8> = Vec::new();
-    image.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)?;
+    image::DynamicImage::ImageLuma8(image).write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)?;
     Ok(bytes)
 }
 
