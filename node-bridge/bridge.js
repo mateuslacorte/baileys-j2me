@@ -21,6 +21,14 @@ if (!fs.existsSync(sessionDir)) {
 
 const store = new FileChatStore(sessionDir, deviceKey);
 
+let currentSock = null;
+
+function retire(sock) {
+    if (!sock) return;
+    try { sock.ev.removeAllListeners(); } catch (_) {}
+    try { sock.end(undefined); } catch (_) {}
+}
+
 async function startBridge() {
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
 
@@ -31,19 +39,23 @@ async function startBridge() {
         syncFullHistory: false
     });
 
+    const previous = currentSock;
+    currentSock = sock;
+    retire(previous);
+
     registerEvents(sock, {
         deviceId,
         sessionDir,
         store,
         saveCreds,
-        onReconnect: startBridge
-    });
-
-    registerCommands(sock, {
-        deviceId,
-        store
+        onReconnect: () => {
+            if (currentSock !== sock) return;
+            startBridge().catch(err => safeSend({ type: 'error', error: err.message }));
+        }
     });
 }
+
+registerCommands(() => currentSock, { deviceId, store });
 
 startBridge().catch(err => {
     safeSend({ type: 'error', error: err.message });

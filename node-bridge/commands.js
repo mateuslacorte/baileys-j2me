@@ -1,13 +1,15 @@
 const readline = require('readline');
 const { safeSend, normalizeJid, resolveMentions, getBestName } = require('./utils');
 
-function registerCommands(sock, { deviceId, store }) {
+function registerCommands(getSock, { deviceId, store }) {
     const rl = readline.createInterface({ input: process.stdin, terminal: false });
 
     rl.on('line', async (line) => {
         try {
             if (!line.trim()) return;
             const cmd = JSON.parse(line);
+            const sock = getSock();
+            if (!sock) return;
 
             if (cmd.action === 'send_message') {
                 let targetJid = cmd.to;
