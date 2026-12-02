@@ -1,4 +1,4 @@
-const { default: makeWASocket, useMultiFileAuthState } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, Browsers } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const fs = require('fs');
 const path = require('path');
@@ -49,7 +49,8 @@ async function startBridge() {
         auth: state,
         printQRInTerminal: false,
         logger: pino({ level: 'silent' }),
-        syncFullHistory: false
+        syncFullHistory: false,
+        browser: Browsers.ubuntu('Chrome')
     });
 
     const previous = currentSock;
