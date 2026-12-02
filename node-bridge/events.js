@@ -1,22 +1,50 @@
 const { DisconnectReason } = require('@whiskeysockets/baileys');
+const fs = require('fs');
+const path = require('path');
 const { safeSend, cleanJid, normalizeJid, resolveMentions, getBestName } = require('./utils');
 const { extractText, extractImageMessage, extractQuoted, saveMediaIfImage } = require('./messages');
 
+function clearAuthState(sessionDir) {
+    try {
+        for (const file of fs.readdirSync(sessionDir)) {
+            if (file !== 'chats_store.json' && file.endsWith('.json')) {
+                fs.unlinkSync(path.join(sessionDir, file));
+            }
+        }
+        console.error('[bridge] Cleared auth state, will generate fresh QR');
+    } catch (e) {
+        console.error('[bridge] Error clearing auth state:', e.message);
+    }
+}
+
 function registerEvents(sock, { deviceId, sessionDir, store, saveCreds, onReconnect }) {
+    let reconnectCount = 0;
+
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
         if (qr) {
+            reconnectCount = 0;
             safeSend({ type: 'qr', device_id: deviceId, qr: qr });
         }
         if (connection === 'close') {
-            const shouldReconnect = (lastDisconnect?.error)?.output?.statusCode !== DisconnectReason.loggedOut;
-            safeSend({ type: 'connection', device_id: deviceId, status: 'close', reconnect: shouldReconnect });
-            if (shouldReconnect && onReconnect) {
+            const statusCode = (lastDisconnect?.error)?.output?.statusCode;
+            const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+            reconnectCount++;
+            const tooManyRetries = reconnectCount >= 10;
+
+            safeSend({ type: 'connection', device_id: deviceId, status: 'close', reconnect: !isLoggedOut && !tooManyRetries });
+
+            if ((isLoggedOut || tooManyRetries) && onReconnect) {
+                reconnectCount = 0;
+                clearAuthState(sessionDir);
+                setTimeout(onReconnect, 1000);
+            } else if (!isLoggedOut && onReconnect) {
                 setTimeout(onReconnect, 3000);
             }
         } else if (connection === 'open') {
+            reconnectCount = 0;
             safeSend({ type: 'connection', device_id: deviceId, status: 'open', user: sock.user });
 
             // Refresh LID mappings from session files
