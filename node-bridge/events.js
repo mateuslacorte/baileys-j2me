@@ -34,14 +34,18 @@ function registerEvents(sock, { deviceId, sessionDir, store, saveCreds, onReconn
             reconnectCount++;
             const tooManyRetries = reconnectCount >= 10;
 
+            console.error('[bridge] ' + deviceId + ' close statusCode=' + statusCode + ' count=' + reconnectCount);
+
             safeSend({ type: 'connection', device_id: deviceId, status: 'close', reconnect: !isLoggedOut && !tooManyRetries });
 
-            if ((isLoggedOut || tooManyRetries) && onReconnect) {
-                reconnectCount = 0;
-                clearAuthState(sessionDir);
-                setTimeout(onReconnect, 1000);
-            } else if (!isLoggedOut && onReconnect) {
-                setTimeout(onReconnect, 3000);
+            if (onReconnect) {
+                if (isLoggedOut || tooManyRetries) {
+                    reconnectCount = 0;
+                    clearAuthState(sessionDir);
+                    onReconnect(true);
+                } else {
+                    onReconnect(false);
+                }
             }
         } else if (connection === 'open') {
             reconnectCount = 0;

@@ -22,11 +22,24 @@ if (!fs.existsSync(sessionDir)) {
 const store = new FileChatStore(sessionDir, deviceKey);
 
 let currentSock = null;
+let reconnectCount = 0;
 
 function retire(sock) {
     if (!sock) return;
     try { sock.ev.removeAllListeners(); } catch (_) {}
     try { sock.end(undefined); } catch (_) {}
+}
+
+function scheduleReconnect(sock, clearAuth) {
+    if (currentSock !== sock) return;
+    if (clearAuth) reconnectCount = 0;
+    reconnectCount++;
+    const delay = Math.min(3000 * Math.pow(2, reconnectCount - 1), 60000);
+    console.error('[bridge] ' + deviceId + ' reconnect #' + reconnectCount + ' in ' + delay + 'ms');
+    setTimeout(() => {
+        if (currentSock !== sock) return;
+        startBridge().catch(err => safeSend({ type: 'error', error: err.message }));
+    }, delay);
 }
 
 async function startBridge() {
@@ -48,10 +61,7 @@ async function startBridge() {
         sessionDir,
         store,
         saveCreds,
-        onReconnect: () => {
-            if (currentSock !== sock) return;
-            startBridge().catch(err => safeSend({ type: 'error', error: err.message }));
-        }
+        onReconnect: (clearAuth) => scheduleReconnect(sock, clearAuth)
     });
 }
 
